@@ -50,7 +50,8 @@ test('native shell runs the registered file by path with its directory as cwd', 
   await writeFile(join(dir, script), windows
     ? "Get-Content -Raw -LiteralPath './expected.txt'\nexit 0\n"
     : "cat './expected.txt'\n")
-  const { result, passed, error } = await runScriptScenario({ ...scenario, script }, dir)
+  // This assertion checks file and working-directory semantics, including a cold PowerShell start.
+  const { result, passed, error } = await runScriptScenario({ ...scenario, script, timeoutMs: 60_000 }, dir)
   assert.equal(passed, true, error ?? result.stderr)
   assert.equal(result.stdout.trim(), 'passed')
   assert.equal(result.exitCode, 0)
