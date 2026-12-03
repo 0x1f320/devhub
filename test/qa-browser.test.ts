@@ -61,3 +61,18 @@ test('Chromium exercises the registered fixture, reports failures and measures r
   assert.equal(failed.passed, false)
   assert.match(failed.error ?? '', /Step 1 \(assertText on status\) failed/)
 })
+
+test('preview registrations require one target and exact HTTP(S) origins', () => {
+  const { file, ...steps } = scenario
+  const url = 'http://localhost:4000/form'
+  const preview = { ...steps, url, allowedOrigins: ['http://localhost:4000'] }
+  assert.ok(browserScenarioSchema.safeParse(preview).success)
+  for (const change of [
+    { file }, { url: 'file:///form' }, { url: 'http://user@localhost:4000/form' },
+    { allowedOrigins: [] }, { allowedOrigins: ['http://localhost'] },
+    { allowedOrigins: ['http://*.localhost:4000'] }, { allowedOrigins: [url] },
+    { allowedOrigins: ['<local>'] },
+  ]) {
+    assert.equal(browserScenarioSchema.safeParse({ ...preview, ...change }).success, false)
+  }
+})
