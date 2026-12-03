@@ -38,15 +38,19 @@ async function nativeCounter(args: string[]) {
   return responseSchema.parse(JSON.parse(stdout));
 }
 
-export async function desktopSessionAvailable(): Promise<boolean> {
-  return nativeCounter(['probe']).then(reply => reply.available).catch(() => false);
+async function probeDesktopSession(): Promise<boolean> {
+  return (await nativeCounter(['probe'])).available;
+}
+
+export function desktopSessionAvailable(): Promise<boolean> {
+  return probeDesktopSession().catch(() => false);
 }
 
 export async function runDesktopScenario(
   scenario: z.infer<typeof desktopScenarioSchema>, registryDir: string
 ): Promise<ScenarioOutcome> {
   const parsed = desktopScenarioSchema.parse(scenario);
-  if ('application' in parsed) return runApplicationScenario(parsed, registryDir, desktopSessionAvailable);
+  if ('application' in parsed) return runApplicationScenario(parsed, registryDir, probeDesktopSession);
   const { fixture, clicks, expectedCount } = parsed;
   try {
     // The helper probes again in the same process that will own the native form.

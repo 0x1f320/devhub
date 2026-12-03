@@ -34,8 +34,12 @@ export async function runApplicationScenario(
   sessionAvailable: () => Promise<boolean>
 ): Promise<ScenarioOutcome> {
   const platform = process.platform;
-  if ((platform !== 'darwin' && platform !== 'win32') || !await sessionAvailable()) {
-    return { passed: false, result: { available: false }, error: 'Interactive desktop session unavailable' };
+  try {
+    if ((platform !== 'darwin' && platform !== 'win32') || !await sessionAvailable()) {
+      return { passed: false, result: { available: false }, error: 'Interactive desktop session unavailable' };
+    }
+  } catch {
+    return { passed: false, result: {}, error: 'Desktop session probe failed or timed out' };
   }
   let target: string;
   try {

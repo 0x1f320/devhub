@@ -9,7 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { applicationScenarioSchema, runApplicationScenario } from '../src/desktop/application.ts';
-import { desktopSessionAvailable, runDesktopScenario } from '../src/qa-desktop.ts';
+import { runDesktopScenario } from '../src/qa-desktop.ts';
 import { loadRegistry } from '../src/scenario-registry.ts';
 
 const examples = fileURLToPath(new URL('../examples/qa/desktop/', import.meta.url));
@@ -31,6 +31,13 @@ test('application registry accepts only executable paths, control IDs and a stat
 test('a lost desktop session reports unavailability before accessing the application', async () => {
   const outcome = await runApplicationScenario(scenario, '.', async () => false);
   assert.deepEqual(outcome, { passed: false, result: { available: false }, error: 'Interactive desktop session unavailable' });
+});
+
+test('probe errors fail an application check distinctly from a locked desktop', {
+  skip: process.platform !== 'darwin' && process.platform !== 'win32',
+}, async () => {
+  const outcome = await runApplicationScenario(scenario, '.', async () => { throw Error('probe timeout'); });
+  assert.deepEqual(outcome, { passed: false, result: {}, error: 'Desktop session probe failed or timed out' });
 });
 
 test('registry containment follows executable symlinks', { skip: process.platform !== 'darwin' }, async t => {
@@ -57,18 +64,17 @@ for (const platform of ['win32', 'darwin'] as const) {
     } else {
       await exec('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', join(examples, 'build.ps1'), root]);
     }
-    if (!await desktopSessionAvailable()) {
-      const outcome = await runDesktopScenario(scenario, examples);
-      assert.match(outcome.error ?? '', /Interactive desktop session unavailable/);
-      t.skip('Verified unavailable session. Native interaction requires an unlocked desktop.');
-      return;
-    }
     const registry = await loadRegistry(registryPath);
     const run = () => registry.run(scenario.id, scenario.kind);
     // A registered executable on disk must also be running at that path.
     const unopened = await run();
     assert.equal(unopened.passed, false);
-    if (platform === 'darwin' && unopened.error?.includes('Accessibility permission required')) {
+    if (unopened.result.available === false) {
+      assert.equal(unopened.error, 'Interactive desktop session unavailable');
+      t.skip('Verified unavailable session. Native interaction requires an unlocked desktop.');
+      return;
+    }
+    if (platform === 'darwin' && unopened.error === 'Accessibility permission required for the worker') {
       t.skip('Verified missing macOS Accessibility permission. Native interaction requires a trusted worker.');
       return;
     }
