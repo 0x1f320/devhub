@@ -29,7 +29,9 @@ async function nativeCounter(args: string[]) {
   } else {
     return { available: false };
   }
-  const { stdout } = await exec(executable, argv, { timeout: 8000, maxBuffer: 8192, killSignal: 'SIGKILL', windowsHide: true });
+  // Keep availability probes short; a cold Windows Forms launch can take longer.
+  const timeout = process.platform === 'win32' && args[0] === 'counter' ? 45_000 : 8000;
+  const { stdout } = await exec(executable, argv, { timeout, maxBuffer: 8192, killSignal: 'SIGKILL', windowsHide: true });
   return responseSchema.parse(JSON.parse(stdout));
 }
 
