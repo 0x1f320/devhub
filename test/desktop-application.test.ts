@@ -87,6 +87,8 @@ for (const platform of ['win32', 'darwin'] as const) {
       let ready;
       const deadline = Date.now() + 15000;
       do {
+        assert.equal(app.exitCode, null, 'Review application exited before exposing its controls');
+        assert.equal(app.signalCode, null, 'Review application was terminated during startup');
         ready = await runDesktopScenario({ ...scenario, initialText: 'probe-only' }, root);
         if (ready.result.observed === scenario.initialText) break;
         await delay(100);

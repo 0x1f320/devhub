@@ -5,6 +5,31 @@ $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 $request = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($EncodedRequest)) | ConvertFrom-Json
 
+# Compare the resolved names returned by Windows, including for short TEMP paths.
+Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+
+public static class RegisteredImage {
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern uint GetFinalPathNameByHandle(SafeFileHandle handle, StringBuilder path, uint size, uint flags);
+
+    public static string Resolve(string path) {
+        using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) {
+            var buffer = new StringBuilder(32768);
+            uint length = GetFinalPathNameByHandle(stream.SafeFileHandle, buffer, (uint)buffer.Capacity, 0);
+            if (length == 0) throw new Win32Exception(Marshal.GetLastWin32Error());
+            if (length >= buffer.Capacity) throw new IOException("Executable path exceeds the Windows path limit");
+            return buffer.ToString();
+        }
+    }
+}
+'@
+
 function Find-Control($root, $processId, $identifier, $type) {
   $condition = [Windows.Automation.AndCondition]::new(
     [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ProcessIdProperty, [int]$processId),
@@ -20,15 +45,19 @@ function Find-Control($root, $processId, $identifier, $type) {
 function Verify {
   $name = [IO.Path]::GetFileNameWithoutExtension($request.target)
   $sessionId = [Diagnostics.Process]::GetCurrentProcess().SessionId
-  $apps = @(foreach ($candidate in [Diagnostics.Process]::GetProcessesByName($name)) {
+  $registeredPath = [RegisteredImage]::Resolve($request.target)
+  $candidates = @([Diagnostics.Process]::GetProcessesByName($name))
+  $inSession = 0
+  $apps = @(foreach ($candidate in $candidates) {
     if ($candidate.SessionId -ne $sessionId) { continue }
+    $inSession++
     # Call the getter explicitly so an access-denied exception reaches catch.
     $module = $candidate.get_MainModule()
-    if ([string]::Equals($module.FileName, $request.target, [StringComparison]::Ordinal)) {
+    if ([string]::Equals([RegisteredImage]::Resolve($module.FileName), $registeredPath, [StringComparison]::Ordinal)) {
       $candidate
     }
   })
-  if ($apps.Count -ne 1) { throw "Expected exactly one running registered application, found $($apps.Count)" }
+  if ($apps.Count -ne 1) { throw "Expected exactly one running registered application, found $($apps.Count) (named processes: $($candidates.Count), in session: $inSession)" }
   $app = $apps[0]
   if ($app.MainWindowHandle -eq [IntPtr]::Zero) { throw 'Registered application has no main window' }
   $root = [Windows.Automation.AutomationElement]::FromHandle($app.MainWindowHandle)
