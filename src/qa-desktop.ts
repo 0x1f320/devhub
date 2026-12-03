@@ -4,14 +4,17 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { z } from 'zod';
 import { scenarioIdSchema, type ScenarioOutcome } from './scenario-types.ts';
+import { applicationScenarioSchema, runApplicationScenario } from './desktop/application.ts';
 
-export const desktopScenarioSchema = z.strictObject({
+const counterScenarioSchema = z.strictObject({
   id: scenarioIdSchema,
   kind: z.literal('desktop-ui'),
   fixture: z.literal('counter'),
   clicks: z.number().int().min(1).max(10),
   expectedCount: z.number().int().min(0).max(10),
 });
+
+export const desktopScenarioSchema = z.union([counterScenarioSchema, applicationScenarioSchema]);
 
 const responseSchema = z.strictObject({ available: z.boolean(), count: z.number().int().min(0).max(10).optional() });
 const exec = promisify(execFile);
@@ -35,14 +38,20 @@ async function nativeCounter(args: string[]) {
   return responseSchema.parse(JSON.parse(stdout));
 }
 
-export async function desktopSessionAvailable(): Promise<boolean> {
-  return nativeCounter(['probe']).then(reply => reply.available).catch(() => false);
+async function probeDesktopSession(): Promise<boolean> {
+  return (await nativeCounter(['probe'])).available;
+}
+
+export function desktopSessionAvailable(): Promise<boolean> {
+  return probeDesktopSession().catch(() => false);
 }
 
 export async function runDesktopScenario(
-  scenario: z.infer<typeof desktopScenarioSchema>, _registryDir: string
+  scenario: z.infer<typeof desktopScenarioSchema>, registryDir: string
 ): Promise<ScenarioOutcome> {
-  const { fixture, clicks, expectedCount } = desktopScenarioSchema.parse(scenario);
+  const parsed = desktopScenarioSchema.parse(scenario);
+  if ('application' in parsed) return runApplicationScenario(parsed, registryDir, probeDesktopSession);
+  const { fixture, clicks, expectedCount } = parsed;
   try {
     // The helper probes again in the same process that will own the native form.
     const reply = await nativeCounter(['counter', String(clicks)]);
