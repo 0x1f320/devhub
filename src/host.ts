@@ -2,9 +2,14 @@ import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { dirname, join } from 'node:path';
 import { Artifacts } from './host-artifacts.ts';
+import { descriptorsSchema, scenarioIdSchema } from './scenario-types.ts';
+import { z } from 'zod';
 import { JobStore, StoreError } from './store.ts';
 
 const leaseMs = 30_000;
+const scenarioRequest = z.strictObject({ os: z.enum(['win32', 'darwin']), scenarioId: scenarioIdSchema });
+const registration = z.object({ scenarios: descriptorsSchema.optional(), desktopSessionAvailable: z.boolean().optional() });
+const outcomeSchema = z.object({ passed: z.boolean(), result: z.record(z.string(), z.unknown()), error: z.string().max(4096).optional() });
 
 function httpError(status: number, message: string) {
   return Object.assign(new Error(message), { status });
@@ -80,6 +85,12 @@ export function createHost(options: {
     if (req.method === 'GET' && path === '/devices') return json(res, 200, store.listDevices());
     if (req.method === 'POST' && path === '/jobs') {
       const body = await readBody(req, 8192);
+      if (Object.hasOwn(body, 'scenarioId')) {
+        const parsed = scenarioRequest.safeParse(body);
+        if (!parsed.success) throw httpError(400, 'Scenario requests require only os and scenarioId');
+        const job = store.submitScenario(parsed.data.os, parsed.data.scenarioId);
+        return json(res, 201, { ...job, artifacts: [] });
+      }
       const job = store.submit({ os: os(body), fixture: str(body, 'fixture'), expectedTitle: str(body, 'expectedTitle') });
       return json(res, 201, { ...job, artifacts: [] });
     }
@@ -99,13 +110,15 @@ export function createHost(options: {
       return;
     }
     if (!workerRoute || req.method !== 'POST') throw httpError(404, 'Unknown route');
-    const body = await readBody(req, path === '/worker/complete' ? 6 * 1024 * 1024 : 8192);
+    const body = await readBody(req, path === '/worker/complete' ? 6 * 1024 * 1024 : path === '/worker/register' ? 32 * 1024 : 8192);
     expire();
     const id = str(body, 'id');
     if (path === '/worker/register') {
       const { capacity } = body;
       if (typeof capacity !== 'number') throw httpError(400, 'Invalid capacity');
-      store.registerDevice({ id, capacity, os: os(body), fixtures: ['welcome'] });
+      const capabilities = registration.safeParse(body);
+      if (!capabilities.success) throw httpError(400, 'Invalid scenario registration');
+      store.registerDevice({ id, capacity, os: os(body), fixtures: ['welcome'], ...capabilities.data });
       const token = randomUUID();
       sessions.set(id, { token, expires: Date.now() + leaseMs });
       return json(res, 201, { session: token });
@@ -120,12 +133,22 @@ export function createHost(options: {
       return json(res, 200, {});
     }
     if (path === '/worker/heartbeat') {
+      if (Object.hasOwn(body, 'desktopSessionAvailable')) {
+        if (typeof body.desktopSessionAvailable !== 'boolean') throw httpError(400, 'Invalid desktop session availability');
+        store.setDesktopSession(id, body.desktopSessionAvailable);
+      }
       session.expires = Date.now() + leaseMs;
       return json(res, 200, {});
     }
     if (path === '/worker/claim') return json(res, 200, store.claim(id));
     if (path === '/worker/complete') {
       const jobId = str(body, 'jobId');
+      if (Object.hasOwn(body, 'passed') || Object.hasOwn(body, 'result')) {
+        const outcome = outcomeSchema.safeParse(body);
+        if (!outcome.success) throw httpError(400, 'Invalid scenario outcome');
+        const job = store.finishScenario(id, jobId, outcome.data);
+        return json(res, 200, { ...job, artifacts: [] });
+      }
       const outcome = Object.hasOwn(body, 'error') ? { error: str(body, 'error') } : { title: str(body, 'title') };
       const job = store.finish(id, jobId, outcome);
       if (job.status === 'failed') {

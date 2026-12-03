@@ -1,0 +1,39 @@
+{
+  "scenarios": [
+    {
+      "id": "save-form",
+      "kind": "chromium-e2e",
+      "file": "form.html",
+      "steps": [
+        { "action": "fill", "target": "name", "value": "Ada" },
+        { "action": "click", "target": "save" },
+        { "action": "assertText", "target": "status", "text": "Saved Ada" }
+      ]
+    },
+    {
+      "id": "time-form",
+      "kind": "chromium-performance",
+      "file": "form.html",
+      "repetitions": 3,
+      "steps": [
+        { "action": "fill", "target": "name", "value": "Ada" },
+        { "action": "click", "target": "save" },
+        { "action": "assertText", "target": "status", "text": "Saved Ada" }
+      ]
+    },
+    {
+      "id": "desktop-counter",
+      "kind": "desktop-ui",
+      "fixture": "counter",
+      "clicks": 2,
+      "expectedCount": 2
+    },
+    {
+      "id": "verify-fixture",
+      "kind": "verification-script",
+      "script": "verify-fixture.mjs",
+      "timeoutMs": 10000,
+      "maxOutputBytes": 1024
+    }
+  ]
+}

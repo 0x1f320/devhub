@@ -3,7 +3,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { chromium, type Browser, type BrowserContext, type Page } from 'playwright';
-import type { Job } from './store.ts';
+import { loadRegistry } from './scenario-registry.ts';
+import { desktopSessionAvailable } from './qa-desktop.ts';
+import type { Job, StoredJob } from './store.ts';
 
 const fixture = new URL('./fixtures/welcome.html', import.meta.url);
 const maxArtifactBytes = 2 * 1024 * 1024;
@@ -61,6 +63,9 @@ async function main() {
   if (url.protocol !== 'https:' && !(url.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname))) {
     throw new Error('Remote workers require an HTTPS host URL');
   }
+  const registry = await loadRegistry(process.env.DEVHUB_SCENARIO_REGISTRY);
+  const hasDesktop = registry.descriptors.some(scenario => scenario.kind === 'desktop-ui');
+  const probeDesktop = async () => hasDesktop && await desktopSessionAvailable();
   const probe = await chromium.launch({ timeout: 15_000 });
   await probe.close();
   await stat(fixture);
@@ -83,23 +88,31 @@ async function main() {
     let session: string | undefined;
     const active = new Set<Promise<void>>();
     let submissionError: unknown;
+    let measuring = false;
     try {
-      ({ session } = await post<{ session: string }>('register', { os, capacity }));
+      const capabilities = { scenarios: registry.descriptors, desktopSessionAvailable: await probeDesktop() };
+      ({ session } = await post<{ session: string }>('register', { os, capacity, ...capabilities }));
       console.log('Registered', id, 'with capacity', capacity);
       let nextHeartbeat = Date.now() + 5000;
       while (!stop.signal.aborted) {
         if (submissionError) throw submissionError;
         if (Date.now() >= nextHeartbeat) {
-          await post('heartbeat', { session });
+          await post('heartbeat', measuring ? { session } : { session, desktopSessionAvailable: await probeDesktop() });
           nextHeartbeat = Date.now() + 5000;
         }
-        if (active.size < capacity) {
-          const job = await post<Job | null>('claim', { session });
+        if (!measuring && active.size < capacity) {
+          const job = await post<StoredJob | null>('claim', { session });
           if (job) {
-            const task = runCheck(job)
+            const exclusive = 'kind' in job && job.kind === 'chromium-performance';
+            if (exclusive) measuring = true;
+            const execution = 'scenarioId' in job ? registry.run(job.scenarioId, job.kind) : runCheck(job);
+            const task = execution
               .then((outcome) => post<void>('complete', { session, jobId: job.id, ...outcome }))
               .catch((error: unknown) => { submissionError = error; })
-              .finally(() => { active.delete(task); });
+              .finally(() => {
+                active.delete(task);
+                if (exclusive) measuring = false;
+              });
             active.add(task);
             continue;
           }

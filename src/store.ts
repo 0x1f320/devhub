@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
+import { descriptorsSchema, type ScenarioDescriptor, type ScenarioOutcome } from './scenario-types.ts'
 
 export type DeviceOS = 'darwin' | 'win32'
 
@@ -8,6 +9,8 @@ export interface DeviceRegistration {
   os: DeviceOS
   capacity: number
   fixtures: string[]
+  scenarios?: ScenarioDescriptor[]
+  desktopSessionAvailable?: boolean
 }
 
 export interface Device extends DeviceRegistration {
@@ -29,6 +32,30 @@ export interface Job extends JobRequest {
   deviceId: string | null
   title: string | null
   error: string | null
+}
+
+export interface ScenarioJob extends Omit<Job, 'fixture' | 'expectedTitle'> {
+  scenarioId: string
+  kind: ScenarioDescriptor['kind']
+  result: Record<string, unknown> | null
+}
+
+export type StoredJob = Job | ScenarioJob
+
+function decodeJob(row: Record<string, unknown>): StoredJob {
+  const { scenarioId, kind, result, fixture, expectedTitle, ...common } = row
+  const job = {
+    id: String(common.id),
+    os: common.os as DeviceOS,
+    status: common.status as JobStatus,
+    deviceId: common.deviceId as string | null,
+    title: common.title as string | null,
+    error: common.error as string | null,
+  }
+  return scenarioId === null
+    ? { ...job, fixture: String(fixture), expectedTitle: String(expectedTitle) }
+    : { ...job, scenarioId: String(scenarioId), kind: kind as ScenarioDescriptor['kind'],
+        result: result === null ? null : JSON.parse(String(result)) }
 }
 
 export type JobOutcome = { title: string } | { error: string }
@@ -73,6 +100,12 @@ export class JobStore {
         fixture TEXT NOT NULL,
         PRIMARY KEY (deviceId, fixture)
       );
+      CREATE TABLE IF NOT EXISTS device_scenarios (
+        deviceId TEXT NOT NULL REFERENCES devices(id),
+        id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        PRIMARY KEY (deviceId, id)
+      );
       CREATE TABLE IF NOT EXISTS jobs (
         id TEXT PRIMARY KEY,
         os TEXT NOT NULL,
@@ -88,6 +121,14 @@ export class JobStore {
     `)
     // A restarted host has lost every live session, including acknowledgment of in-flight work.
     this.transaction(() => {
+      // Additive migration for databases created by the title-check worker.
+      const columns = this.db.prepare("PRAGMA table_info(jobs)").all()
+      for (const name of ['scenarioId', 'kind', 'result']) {
+        if (!columns.some(c => c.name === name)) this.db.exec(`ALTER TABLE jobs ADD COLUMN ${name} TEXT`)
+      }
+      if (!this.db.prepare("PRAGMA table_info(devices)").all().some(c => c.name === 'desktopSessionAvailable')) {
+        this.db.exec('ALTER TABLE devices ADD COLUMN desktopSessionAvailable INTEGER NOT NULL DEFAULT 0')
+      }
       this.db.exec(`
         UPDATE devices SET online = 0 WHERE online = 1;
         UPDATE jobs SET status = 'unknown', error = 'Host restarted before receiving the result'
@@ -119,6 +160,13 @@ export class JobStore {
     }
     for (const fixture of device.fixtures) validateIdentifier(fixture, 'fixture')
 
+    const scenarios = descriptorsSchema.safeParse(device.scenarios ?? [])
+    if (!scenarios.success || new Set(scenarios.data.map(s => s.id)).size !== scenarios.data.length) {
+      throw new StoreError(400, 'Invalid or duplicate scenario descriptors')
+    }
+    if (device.desktopSessionAvailable !== undefined && typeof device.desktopSessionAvailable !== 'boolean') {
+      throw new StoreError(400, 'Invalid desktop session availability')
+    }
     this.transaction(() => {
       const previous = this.db.prepare('SELECT online FROM devices WHERE id = ?').get(device.id)
       if (previous?.online) throw new StoreError(409, 'Device is already connected')
@@ -129,7 +177,22 @@ export class JobStore {
       this.db.prepare('DELETE FROM device_fixtures WHERE deviceId = ?').run(device.id)
       const addFixture = this.db.prepare('INSERT INTO device_fixtures (deviceId, fixture) VALUES (?, ?)')
       for (const fixture of new Set(device.fixtures)) addFixture.run(device.id, fixture)
+      this.setDesktopSession(device.id, device.desktopSessionAvailable ?? false)
+      this.db.prepare('DELETE FROM device_scenarios WHERE deviceId = ?').run(device.id)
+      const conflict = this.db.prepare(`
+        SELECT 1 FROM device_scenarios s JOIN devices d ON d.id = s.deviceId
+        WHERE d.os = ? AND s.id = ? AND s.kind != ?
+      `)
+      const add = this.db.prepare('INSERT INTO device_scenarios (deviceId, id, kind) VALUES (?, ?, ?)')
+      for (const scenario of scenarios.data) {
+        if (conflict.get(device.os, scenario.id, scenario.kind)) throw new StoreError(409, 'Scenario kind conflicts with another device')
+        add.run(device.id, scenario.id, scenario.kind)
+      }
     })
+  }
+
+  setDesktopSession(id: string, available: boolean): void {
+    this.db.prepare('UPDATE devices SET desktopSessionAvailable = ? WHERE id = ?').run(Number(available), id)
   }
 
   disconnectDevice(id: string): void {
@@ -144,8 +207,12 @@ export class JobStore {
 
   listDevices(): Device[] {
     const rows = this.db.prepare(`
-      SELECT id, os, capacity, online,
-        CASE WHEN online = 1 THEN capacity - (
+      SELECT id, os, capacity, online, desktopSessionAvailable,
+        (SELECT json_group_array(json_object('id', id, 'kind', kind) ORDER BY id)
+         FROM device_scenarios WHERE deviceId = devices.id) AS scenarios,
+        CASE WHEN online = 1 AND NOT EXISTS (
+          SELECT 1 FROM jobs WHERE deviceId = devices.id AND status = 'running' AND kind = 'chromium-performance'
+        ) THEN capacity - (
           SELECT COUNT(*) FROM jobs WHERE deviceId = devices.id AND status = 'running'
         ) ELSE 0 END AS available,
         (SELECT json_group_array(fixture ORDER BY fixture) FROM device_fixtures WHERE deviceId = devices.id) AS fixtures
@@ -157,6 +224,8 @@ export class JobStore {
       capacity: Number(row.capacity),
       available: Number(row.available),
       online: Boolean(row.online),
+      scenarios: JSON.parse(String(row.scenarios)),
+      desktopSessionAvailable: Boolean(row.online && row.desktopSessionAvailable),
       fixtures: JSON.parse(String(row.fixtures)) as string[],
     }))
   }
@@ -182,22 +251,44 @@ export class JobStore {
     })
   }
 
-  claim(deviceId: string): Job | null {
+  submitScenario(os: DeviceOS, scenarioId: string): ScenarioJob {
+    validateOS(os)
+    validateIdentifier(scenarioId, 'scenario')
     return this.transaction(() => {
-      const device = this.db.prepare('SELECT os, capacity, online FROM devices WHERE id = ?').get(deviceId)
-      if (!device?.online) throw new StoreError(409, 'Device is offline or unregistered')
-      const running = this.db.prepare("SELECT COUNT(*) AS count FROM jobs WHERE deviceId = ? AND status = 'running'").get(deviceId)
-      if (Number(running?.count) >= Number(device.capacity)) return null
-
+      const descriptor = this.db.prepare(`
+        SELECT kind FROM device_scenarios s JOIN devices d ON d.id = s.deviceId
+        WHERE d.os = ? AND s.id = ? LIMIT 1
+      `).get(os, scenarioId)
+      if (!descriptor) throw new StoreError(404, 'No registered device supports the requested OS and scenario')
+      const id = randomUUID()
       const row = this.db.prepare(`
-        UPDATE jobs SET status = 'running', deviceId = ?
-        WHERE id = (
-          SELECT id FROM jobs WHERE status = 'queued' AND os = ?
-          AND fixture IN (SELECT fixture FROM device_fixtures WHERE deviceId = ?)
-          ORDER BY rowid LIMIT 1
-        ) RETURNING *
-      `).get(deviceId, device.os, deviceId)
-      return row ? { ...row } as unknown as Job : null
+        INSERT INTO jobs (id, os, fixture, expectedTitle, scenarioId, kind, status)
+        VALUES (?, ?, '', '', ?, ?, 'queued') RETURNING *
+      `).get(id, os, scenarioId, descriptor.kind)!
+      return decodeJob(row) as ScenarioJob
+    })
+  }
+
+  claim(deviceId: string): StoredJob | null {
+    return this.transaction(() => {
+      const device = this.db.prepare('SELECT * FROM devices WHERE id = ?').get(deviceId)
+      if (!device?.online) throw new StoreError(409, 'Device is offline or unregistered')
+      const running = this.db.prepare("SELECT kind FROM jobs WHERE deviceId = ? AND status = 'running'").all(deviceId)
+      if (running.length >= Number(device.capacity) || running.some(j => j.kind === 'chromium-performance')) return null
+      const desktopReady = device.desktopSessionAvailable && !running.some(j => j.kind === 'desktop-ui')
+      const next = this.db.prepare(`
+        SELECT id, kind FROM jobs j WHERE status = 'queued' AND os = ?
+        AND (kind IS NULL OR kind != 'desktop-ui' OR ? = 1)
+        AND (
+          (scenarioId IS NULL AND fixture IN (SELECT fixture FROM device_fixtures WHERE deviceId = ?))
+          OR EXISTS (SELECT 1 FROM device_scenarios s WHERE s.deviceId = ? AND s.id = j.scenarioId AND s.kind = j.kind)
+        )
+        ORDER BY rowid LIMIT 1
+      `).get(device.os, Number(desktopReady), deviceId, deviceId)
+      // Drain the device once an exclusive measurement reaches the head of its queue.
+      if (!next || (next.kind === 'chromium-performance' && running.length)) return null
+      const row = this.db.prepare("UPDATE jobs SET status = 'running', deviceId = ? WHERE id = ? RETURNING *").get(deviceId, next.id)!
+      return decodeJob(row)
     })
   }
 
@@ -211,6 +302,7 @@ export class JobStore {
     return this.transaction(() => {
       const job = this.getJob(jobId)
       if (!job || job.deviceId !== deviceId) throw new StoreError(404, 'Job is not assigned to this device')
+      if ('scenarioId' in job) throw new StoreError(400, 'Expected a scenario result')
       const error = 'error' in outcome ? outcome.error : title === job.expectedTitle ? null : 'Page title did not match'
       const status = error === null ? 'passed' : 'failed'
       if (job.status === status && job.title === title && job.error === error) return job
@@ -220,9 +312,29 @@ export class JobStore {
     })
   }
 
-  getJob(id: string): Job | null {
+  finishScenario(deviceId: string, jobId: string, outcome: ScenarioOutcome): ScenarioJob {
+    const result = JSON.stringify(outcome.result)
+    if (typeof outcome.passed !== 'boolean' || !outcome.result || typeof outcome.result !== 'object' ||
+        Array.isArray(outcome.result) || Buffer.byteLength(result) > 512 * 1024 ||
+        (outcome.error !== undefined && (typeof outcome.error !== 'string' || outcome.error.length > 4096 || outcome.passed))) {
+      throw new StoreError(400, 'Invalid scenario outcome')
+    }
+    const status = outcome.passed ? 'passed' : 'failed'
+    const error = outcome.passed ? null : outcome.error || 'Scenario failed'
+    return this.transaction(() => {
+      const job = this.getJob(jobId)
+      if (!job || job.deviceId !== deviceId) throw new StoreError(404, 'Job is not assigned to this device')
+      if (!('scenarioId' in job)) throw new StoreError(400, 'Expected a title check result')
+      if (job.status === status && job.error === error && JSON.stringify(job.result) === result) return job
+      if (job.status !== 'running') throw new StoreError(409, 'Job is no longer running')
+      this.db.prepare('UPDATE jobs SET status = ?, error = ?, result = ? WHERE id = ?').run(status, error, result, jobId)
+      return { ...job, status, error, result: outcome.result }
+    })
+  }
+
+  getJob(id: string): StoredJob | null {
     const row = this.db.prepare('SELECT * FROM jobs WHERE id = ?').get(id)
-    return row ? { ...row } as unknown as Job : null
+    return row ? decodeJob(row) : null
   }
 
   close(): void {
