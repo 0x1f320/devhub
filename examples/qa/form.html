@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8">
+  <title>QA profile form</title>
+  <main>
+    <h1>Profile</h1>
+    <form>
+      <label>Name <input name="name" data-testid="name" required></label>
+      <button data-testid="save">Save</button>
+    </form>
+    <p data-testid="status" role="status"></p>
+  </main>
+  <script>
+    document.querySelector('form').addEventListener('submit', event => {
+      event.preventDefault()
+      const name = new FormData(event.target).get('name')
+      document.querySelector('[role=status]').textContent = 'Saved ' + name
+    })
+  </script>
+</html>

@@ -2,6 +2,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { McpServer } from '@modelcontextprotocol/server'
 import { serveStdio } from '@modelcontextprotocol/server/stdio'
 import { z } from 'zod'
+import { scenarioIdSchema } from './scenario-types.ts'
 
 const hostUrl = new URL(process.env.DEVHUB_HOST_URL ?? 'http://127.0.0.1:4317')
 if (hostUrl.protocol !== 'https:' && !(hostUrl.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(hostUrl.hostname))) {
@@ -45,7 +46,7 @@ async function readJob(id: string, signal: AbortSignal) {
 serveStdio(() => {
   const server = new McpServer({ name: 'devhub', version: '0.1.0' })
   server.registerTool('list_devices', {
-    description: 'List registered devices, their operating systems and available capacity.',
+    description: 'List registered devices, OS, available slots, desktop session availability and registered scenario IDs and kinds.',
     inputSchema: z.object({}),
   }, async (_args, ctx) => {
     const devices = z.array(z.record(z.string(), z.unknown())).parse(await request('/devices', ctx.mcpReq.signal))
@@ -59,6 +60,11 @@ serveStdio(() => {
       fixture: z.literal('welcome').default('welcome').describe('Built-in local page'),
       expectedTitle: z.string().max(4096).default('DevHub Chromium Check'),
     }),
+  }, async (args, ctx) => toolResult(jobSchema.parse(await request('/jobs', ctx.mcpReq.signal, args))))
+
+  server.registerTool('run_scenario', {
+    description: 'Queue an operator-registered QA scenario by ID on the requested OS. Discover IDs with list_devices and retrieve results with wait_job.',
+    inputSchema: z.strictObject({ os: z.enum(['win32', 'darwin']), scenarioId: scenarioIdSchema }),
   }, async (args, ctx) => toolResult(jobSchema.parse(await request('/jobs', ctx.mcpReq.signal, args))))
 
   server.registerTool('get_job', {

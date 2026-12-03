@@ -1,0 +1,57 @@
+import { execFile } from 'node:child_process';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { z } from 'zod';
+import { scenarioIdSchema, type ScenarioOutcome } from './scenario-types.ts';
+
+export const desktopScenarioSchema = z.strictObject({
+  id: scenarioIdSchema,
+  kind: z.literal('desktop-ui'),
+  fixture: z.literal('counter'),
+  clicks: z.number().int().min(1).max(10),
+  expectedCount: z.number().int().min(0).max(10),
+});
+
+const responseSchema = z.strictObject({ available: z.boolean(), count: z.number().int().min(0).max(10).optional() });
+const exec = promisify(execFile);
+
+async function nativeCounter(args: string[]) {
+  const helpers = fileURLToPath(new URL('./fixtures/desktop/', import.meta.url));
+  let executable: string;
+  let argv: string[];
+  if (process.platform === 'darwin') {
+    executable = '/usr/bin/osascript';
+    argv = ['-l', 'JavaScript', join(helpers, 'counter.js'), ...args];
+  } else if (process.platform === 'win32') {
+    executable = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+    argv = ['-NoProfile', '-NonInteractive', '-STA', '-ExecutionPolicy', 'Bypass', '-File', join(helpers, 'counter.ps1'), ...args];
+  } else {
+    return { available: false };
+  }
+  const { stdout } = await exec(executable, argv, { timeout: 8000, maxBuffer: 8192, killSignal: 'SIGKILL', windowsHide: true });
+  return responseSchema.parse(JSON.parse(stdout));
+}
+
+export async function desktopSessionAvailable(): Promise<boolean> {
+  return nativeCounter(['probe']).then(reply => reply.available).catch(() => false);
+}
+
+export async function runDesktopScenario(
+  scenario: z.infer<typeof desktopScenarioSchema>, _registryDir: string
+): Promise<ScenarioOutcome> {
+  const { fixture, clicks, expectedCount } = desktopScenarioSchema.parse(scenario);
+  try {
+    // The helper probes again in the same process that will own the native form.
+    const reply = await nativeCounter(['counter', String(clicks)]);
+    if (!reply.available) return { passed: false, result: { available: false }, error: 'Interactive desktop session unavailable' };
+    if (reply.count === undefined) throw Error('Counter missing from desktop helper response');
+    const result = { fixture, clicks, count: reply.count, expectedCount };
+    if (reply.count !== expectedCount) {
+      return { passed: false, result, error: `Expected counter to display ${expectedCount}, observed ${reply.count}` };
+    }
+    return { passed: true, result };
+  } catch {
+    return { passed: false, result: { fixture }, error: 'Desktop counter helper failed or timed out' };
+  }
+}
