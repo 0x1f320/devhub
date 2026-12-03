@@ -1,0 +1,32 @@
+name: Pull request title
+
+on:
+  pull_request:
+    types: [opened, reopened, edited, synchronize]
+
+permissions: {}
+
+concurrency:
+  group: pr-title-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  title:
+    name: Validate PR title
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check Conventional Commits format
+        shell: python
+        run: |
+          import json
+          import os
+          import re
+          import sys
+
+          with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as event:
+              title = json.load(event)["pull_request"]["title"]
+
+          pattern = r"(?:build|chore|ci|docs|feat|fix|perf|refactor|revert|style|test)(?:\([\w./-]+\))?!?: (\S(?:[^\r\n]*\S)?)"
+          match = re.fullmatch(pattern, title, flags=re.ASCII)
+          if not match or not re.search(r"[A-Za-z]", match.group(1)):
+              sys.exit("Use an English Conventional Commits title, e.g. 'chore: initial commit' or 'feat(worker)!: change registration'.")

@@ -1,0 +1,68 @@
+name: Verify and release
+
+on:
+  pull_request:
+  push:
+    branches: [dev, main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify-windows:
+    name: Verify on windows-latest
+    runs-on: windows-latest
+    steps: &verify-steps
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - run: npm ci
+      - run: npx playwright install --only-shell chromium
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run smoke
+
+  verify-macos:
+    name: Verify on macos-latest
+    runs-on: macos-latest
+    steps: *verify-steps
+
+  verification:
+    name: Required verification
+    needs: [verify-windows, verify-macos]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require both platforms to pass
+        env:
+          WINDOWS_RESULT: ${{ needs.verify-windows.result }}
+          MACOS_RESULT: ${{ needs.verify-macos.result }}
+        run: |
+          echo "Windows: $WINDOWS_RESULT, macOS: $MACOS_RESULT"
+          [[ "$WINDOWS_RESULT" == success && "$MACOS_RESULT" == success ]]
+
+  release:
+    name: Publish GitHub release
+    if: github.event_name == 'push'
+    needs: verification
+    concurrency:
+      group: devhub-release
+      queue: max
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - run: npm ci
+      - name: Publish the verified commit
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: npm exec -- semantic-release

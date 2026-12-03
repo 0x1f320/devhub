@@ -1,0 +1,11 @@
+{
+  "scenarios": [{
+    "id": "approve-review",
+    "kind": "desktop-ui",
+    "application": { "darwin": "Review", "win32": "Review.exe" },
+    "buttonId": "approve",
+    "statusId": "review-status",
+    "initialText": "Draft",
+    "expectedText": "Approved"
+  }]
+}
