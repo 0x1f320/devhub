@@ -3,3 +3,4 @@ devhub.sqlite*
 devhub-artifacts/
 .env
 .DS_Store
+dist/

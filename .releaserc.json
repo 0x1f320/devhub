@@ -29,6 +29,7 @@
     [
       "@semantic-release/github",
       {
+        "assets": ["dist/DevHub-macOS-*.zip"],
         "successCommentCondition": false,
         "failCommentCondition": false,
         "releasedLabels": false

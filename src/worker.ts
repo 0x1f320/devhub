@@ -51,7 +51,7 @@ export async function runCheck(job: Pick<Job, 'fixture' | 'expectedTitle'>) {
   }
 }
 
-async function main() {
+export async function startWorker() {
   const id = process.env.DEVHUB_DEVICE_ID;
   const token = process.env.DEVHUB_WORKER_TOKEN;
   const capacity = Number(process.env.DEVHUB_CAPACITY ?? 1);
@@ -94,13 +94,14 @@ async function main() {
       ({ session } = await post<{ session: string }>('register', { os, capacity, ...capabilities }));
       console.log('Registered', id, 'with capacity', capacity);
       let nextHeartbeat = Date.now() + 5000;
-      while (!stop.signal.aborted) {
+      while (!stop.signal.aborted || active.size) {
         if (submissionError) throw submissionError;
         if (Date.now() >= nextHeartbeat) {
-          await post('heartbeat', measuring ? { session } : { session, desktopSessionAvailable: await probeDesktop() });
+          const capabilities = measuring || stop.signal.aborted ? {} : { desktopSessionAvailable: await probeDesktop() };
+          await post('heartbeat', { session, ...capabilities });
           nextHeartbeat = Date.now() + 5000;
         }
-        if (!measuring && active.size < capacity) {
+        if (!stop.signal.aborted && !measuring && active.size < capacity) {
           const job = await post<StoredJob | null>('claim', { session });
           if (job) {
             const exclusive = 'kind' in job && job.kind === 'chromium-performance';
@@ -117,7 +118,8 @@ async function main() {
             continue;
           }
         }
-        await pause(500);
+        if (stop.signal.aborted) await delay(500);
+        else await pause(500);
       }
     } catch (error) {
       console.error(String(error));
@@ -130,7 +132,7 @@ async function main() {
 }
 
 if (import.meta.main) {
-  main().catch((error: unknown) => {
+  startWorker().catch((error: unknown) => {
     console.error(error);
     process.exitCode = 1;
   });
