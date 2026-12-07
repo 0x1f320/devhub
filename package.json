@@ -11,6 +11,7 @@
     "host": "node src/host.ts",
     "worker": "node src/worker.ts",
     "mcp": "node src/mcp.ts",
+    "package:macos": "bash scripts/package-macos.sh",
     "typecheck": "tsc --noEmit",
     "test": "node --test \"test/*.test.ts\"",
     "smoke": "node scripts/smoke.ts"

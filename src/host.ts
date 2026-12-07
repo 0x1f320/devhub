@@ -57,11 +57,13 @@ function json(res: ServerResponse, status: number, value: unknown) {
 
 export function createHost(options: {
   db: string; artifacts: string; clientToken: string; workerToken: string;
+  openStoreOnListen?: boolean;
 }) {
   if (!options.clientToken.trim() || !options.workerToken.trim() || matches(options.workerToken, options.clientToken)) {
     throw new Error('Set distinct DEVHUB_CLIENT_TOKEN and DEVHUB_WORKER_TOKEN values');
   }
-  const store = new JobStore(options.db);
+  let store: JobStore;
+  if (!options.openStoreOnListen) store = new JobStore(options.db);
   const artifacts = new Artifacts(options.artifacts);
   const sessions = new Map<string, { token: string; expires: number }>();
   function expire() {
@@ -83,6 +85,7 @@ export function createHost(options: {
     }
     expire();
     if (req.method === 'GET' && path === '/devices') return json(res, 200, store.listDevices());
+    if (req.method === 'GET' && path === '/jobs') return json(res, 200, store.listJobs());
     if (req.method === 'POST' && path === '/jobs') {
       const body = await readBody(req, 8192);
       if (Object.hasOwn(body, 'scenarioId')) {
@@ -172,23 +175,26 @@ export function createHost(options: {
         ? { error: 'Internal server error' } : { error: error.message });
     });
   });
+  if (options.openStoreOnListen) server.once('listening', () => { store = new JobStore(options.db); });
   server.on('close', () => {
     clearInterval(sweep);
     for (const device of sessions.keys()) store.disconnectDevice(device);
-    store.close();
+    store?.close();
   });
   return server;
 }
 
-if (import.meta.main) {
+export function startHost(openStoreOnListen = false, onReady?: () => void) {
   const db = process.env.DEVHUB_DB ?? 'devhub.sqlite';
   const host = process.env.DEVHUB_BIND ?? '127.0.0.1';
   const port = Number(process.env.DEVHUB_PORT ?? 4317);
   if (!['127.0.0.1', '::1'].includes(host)) throw new Error('Bind the host to loopback and use a TLS reverse proxy for remote workers');
   const server = createHost({
     db, artifacts: process.env.DEVHUB_ARTIFACTS ?? join(dirname(db), 'devhub-artifacts'),
-    clientToken: process.env.DEVHUB_CLIENT_TOKEN ?? '', workerToken: process.env.DEVHUB_WORKER_TOKEN ?? '',
+    clientToken: process.env.DEVHUB_CLIENT_TOKEN ?? '', workerToken: process.env.DEVHUB_WORKER_TOKEN ?? '', openStoreOnListen,
   });
-  server.listen(port, host, () => console.log('DevHub listening on', server.address()));
+  server.listen(port, host, onReady ?? (() => console.log('DevHub listening on', server.address())));
   for (const signal of ['SIGTERM', 'SIGINT']) process.once(signal, () => server.close());
 }
+
+if (import.meta.main) startHost();

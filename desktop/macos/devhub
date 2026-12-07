@@ -1,0 +1,16 @@
+#!/bin/sh
+set -eu
+unset CDPATH
+
+# Resolve the installed link so a shell can run it from any directory.
+launcher=$0
+while [ -L "$launcher" ]; do
+  folder=$(cd -P "$(dirname "$launcher")" && pwd)
+  link=$(/usr/bin/readlink "$launcher")
+  case $link in
+    /*) launcher=$link ;;
+    *) launcher=$folder/$link ;;
+  esac
+done
+resources=$(cd -P "$(dirname "$launcher")/.." && pwd)
+exec "$resources/node" "$resources/devhub/src/cli.ts" "$@"

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, stat } from 'node:fs/promises';
+import { createServer } from 'node:net';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -27,6 +28,8 @@ test('host separates roles, protects worker sessions, and serves failed check ev
     });
   }
   assert.equal((await request('/devices', 'worker-token')).status, 401);
+  assert.equal((await request('/jobs', 'worker-token')).status, 401);
+  assert.deepEqual(await (await request('/jobs', 'client-token')).json(), []);
   const device = { id: 'workstation', os: 'darwin', capacity: 1 };
   assert.equal((await request('/worker/register', 'client-token', device)).status, 401);
   const registration = await request('/worker/register', 'worker-token', device);
@@ -48,6 +51,13 @@ test('host separates roles, protects worker sessions, and serves failed check ev
   const result = await done.json();
   assert.equal(result.status, 'failed');
   assert.deepEqual(result.artifacts, ['screenshot.png']);
+  const queued = await (await request('/jobs', 'client-token', {
+    os: device.os, fixture: 'welcome', expectedTitle: 'DevHub Chromium Check',
+  })).json();
+  assert.deepEqual(await (await request('/jobs', 'client-token')).json(), [
+    { id: queued.id, os: 'darwin', status: 'queued', deviceId: null, scenarioId: null, fixture: 'welcome' },
+    { id: job.id, os: 'darwin', status: 'failed', deviceId: device.id, scenarioId: null, fixture: 'welcome' },
+  ]);
   const path = '/jobs/' + job.id + '/artifacts/screenshot.png';
   assert.equal((await request(path, 'worker-token')).status, 401);
   const data = await request(path, 'client-token');
@@ -55,4 +65,22 @@ test('host separates roles, protects worker sessions, and serves failed check ev
   assert.deepEqual(Buffer.from(await data.arrayBuffer()), evidence);
   assert.equal((await request('/worker/disconnect', 'worker-token', auth)).status, 200);
   assert.equal((await request('/worker/heartbeat', 'worker-token', auth)).status, 409);
+});
+
+test('a desktop host that cannot bind leaves its database unopened', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'devhub-desktop-host-'));
+  const occupied = createServer();
+  occupied.listen(0, '127.0.0.1');
+  await once(occupied, 'listening');
+  t.after(async () => {
+    await new Promise<void>(resolve => occupied.close(() => resolve()));
+    await rm(dir, { recursive: true, force: true });
+  });
+  const db = join(dir, 'devhub.sqlite');
+  const host = createHost({ db, artifacts: dir, clientToken: 'client', workerToken: 'worker', openStoreOnListen: true });
+  host.listen((occupied.address() as AddressInfo).port, '127.0.0.1');
+  const [error] = await once(host, 'error');
+  assert.equal(error.code, 'EADDRINUSE');
+  await assert.rejects(stat(db), { code: 'ENOENT' });
+  await new Promise<void>(resolve => host.close(() => resolve()));
 });

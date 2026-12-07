@@ -4,36 +4,15 @@ import { serveStdio } from '@modelcontextprotocol/server/stdio'
 import { z } from 'zod'
 import { scenarioIdSchema } from './scenario-types.ts'
 
-const hostUrl = new URL(process.env.DEVHUB_HOST_URL ?? 'http://127.0.0.1:4317')
-if (hostUrl.protocol !== 'https:' && !(hostUrl.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(hostUrl.hostname))) {
-  throw new Error('Remote clients require an HTTPS host URL')
-}
-const token = process.env.DEVHUB_CLIENT_TOKEN
-if (!token) throw new Error('Set DEVHUB_CLIENT_TOKEN to connect to the host.')
+import { connectClient } from './client.ts'
+
+const request = connectClient()
 
 const jobSchema = z.looseObject({
   id: z.string(),
   status: z.enum(['queued', 'running', 'passed', 'failed', 'unknown']),
 })
 const jobId = z.string().min(1).max(128).regex(/^[a-zA-Z0-9_-]+$/)
-
-async function request(path: string, signal: AbortSignal, body?: object): Promise<unknown> {
-  const response = await fetch(new URL(path, hostUrl), {
-    method: body ? 'POST' : 'GET',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      ...(body && { 'Content-Type': 'application/json' }),
-    },
-    body: body ? JSON.stringify(body) : undefined,
-    redirect: 'error',
-    signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
-  })
-  if (!response.ok) {
-    const problem = z.object({ error: z.string() }).safeParse(await response.json().catch(() => null))
-    throw new Error(`DevHub host returned ${response.status}: ${problem.success ? problem.data.error : response.statusText}`)
-  }
-  return response.json()
-}
 
 function toolResult(data: Record<string, unknown>) {
   return { structuredContent: data, content: [{ type: 'text' as const, text: JSON.stringify(data) }] }

@@ -337,6 +337,14 @@ export class JobStore {
     return row ? decodeJob(row) : null
   }
 
+  listJobs() {
+    return this.db.prepare(`
+      SELECT id, os, status, deviceId, scenarioId,
+        CASE WHEN scenarioId IS NULL THEN fixture END AS fixture
+      FROM jobs ORDER BY rowid DESC LIMIT 100
+    `).all()
+  }
+
   close(): void {
     this.db.close()
   }
